@@ -370,6 +370,8 @@ static __always_inline void bch2_dio_write_end(struct dio_write *dio)
 	req->ki_pos	+= (u64) dio->op.written << 9;
 	dio->written	+= dio->op.written;
 
+	bch2_inode_journal_seq_update(inode, dio->op.journal_seq);
+
 	if (dio->extending) {
 		guard(spinlock)(&inode->v.i_lock);
 		if (req->ki_pos > inode->v.i_size)
@@ -471,6 +473,8 @@ static __always_inline long bch2_dio_write_loop(struct dio_write *dio)
 			dio->op.flags |= BCH_WRITE_sync;
 		if (dio->flush)
 			dio->op.flags |= BCH_WRITE_flush;
+		/* An extending write already needs the inode lock in intent mode. */
+		dio->op.inode_update = dio->extending;
 		dio->op.flags |= BCH_WRITE_check_enospc;
 
 		ret = bch2_quota_reservation_add(c, inode, &dio->quota_res,

@@ -48,6 +48,7 @@ static inline void bch2_write_op_init(struct bch_write_op *op, struct bch_fs *c,
 	op->nr_replicas		= 0;
 	op->watermark		= BCH_WATERMARK_normal;
 	op->incompressible	= 0;
+	op->inode_update	= false;
 	op->open_buckets.nr	= 0;
 	op->devs_have.nr	= 0;
 	op->target		= 0;
@@ -59,6 +60,7 @@ static inline void bch2_write_op_init(struct bch_write_op *op, struct bch_fs *c,
 	op->res			= (struct disk_reservation) { 0 };
 	op->new_i_size		= U64_MAX;
 	op->i_sectors_delta	= 0;
+	op->journal_seq		= 0;
 	op->devs_need_flush	= NULL;
 }
 

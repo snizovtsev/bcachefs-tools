@@ -945,13 +945,78 @@ static void bi_sectors_underflow(struct btree_trans *trans,
 		*i_sectors_delta = 0;
 }
 
+static inline void extent_update_inode_opts(struct bch_fs *c,
+					    struct bkey_s_c_inode_v3 inode,
+					    struct bch_inode_opts *opts)
+{
+	/* The upgrade sets has_inode_opts on existing inodes too. */
+	if (likely(!(le64_to_cpu(inode.v->bi_flags) & BCH_INODE_has_inode_opts))) {
+		bch2_inode_opts_get(c, opts, false);
+	} else {
+		struct bch_inode_unpacked inode_u;
+
+		bch2_inode_unpack(c, inode.s_c, &inode_u);
+		bch2_inode_opts_get_inode(c, &inode_u, opts);
+	}
+}
+
+/*
+ * A plain overwrite only needs to update bi_journal_seq for fsync.
+ * If the caller tracks the commit sequence, a shared lookup suffices
+ * to check i_size and get the inode's I/O options.
+ *
+ * The transaction retains the cached path after the iterator exits.
+ * Commit must keep or reacquire the read lock. If we need an update,
+ * the caller looks up the key again under intent.
+ */
+static int bch2_extent_update_inode_needed(struct btree_trans *trans,
+					   struct btree_iter *extent_iter,
+					   u64 new_i_size,
+					   struct bch_inode_opts *opts,
+					   bool *needed)
+{
+	*needed = true;
+
+	CLASS(btree_iter, iter)(trans, BTREE_ID_inodes,
+				SPOS(0,
+				     extent_iter->pos.inode,
+				     extent_iter->snapshot),
+				BTREE_ITER_cached);
+	struct bkey_s_c k = bkey_try(bch2_btree_iter_peek_slot(&iter));
+
+	/* An inherited inode must be copied into the extent's snapshot. */
+	if (k.k->type != KEY_TYPE_inode_v3 ||
+	    k.k->p.snapshot != iter.snapshot)
+		return 0;
+
+	struct bkey_s_c_inode_v3 inode = bkey_s_c_to_inode_v3(k);
+
+	if (new_i_size > le64_to_cpu(inode.v->bi_size))
+		return 0;
+
+	extent_update_inode_opts(trans->c, inode, opts);
+	*needed = false;
+	return 0;
+}
+
 static inline int bch2_extent_update_i_size_sectors(struct btree_trans *trans,
 						    struct btree_iter *extent_iter,
 						    u64 new_i_size,
 						    s64 i_sectors_delta,
-						    struct bch_inode_opts *opts)
+						    struct bch_inode_opts *opts,
+						    bool may_skip_inode_update)
 {
 	struct bch_fs *c = trans->c;
+
+	if (may_skip_inode_update && !i_sectors_delta) {
+		bool needed;
+
+		try(bch2_extent_update_inode_needed(trans, extent_iter,
+						    new_i_size,
+						    opts, &needed));
+		if (!needed)
+			return 0;
+	}
 
 	CLASS(btree_iter, iter)(trans, BTREE_ID_inodes,
 				SPOS(0,
@@ -972,30 +1037,11 @@ static inline int bch2_extent_update_i_size_sectors(struct btree_trans *trans,
 		k_mut = errptr_try(bch2_inode_to_v3(trans, k_mut));
 	struct bkey_i_inode_v3 *inode = bkey_i_to_inode_v3(k_mut);
 
-	/*
-	 * Fast path: if the inode has no per-inode io opts (the common case),
-	 * skip the full unpack and use fs defaults. has_inode_opts is set on
-	 * existing inodes by the upgrade's scheduled passes; version upgrades
-	 * always run, so by the time we're doing io the flags are trustworthy:
-	 */
-	if (likely(!(le64_to_cpu(inode->v.bi_flags) & BCH_INODE_has_inode_opts))) {
-		bch2_inode_opts_get(c, opts, false);
-	} else {
-		struct bch_inode_unpacked inode_u;
-		bch2_inode_unpack(c, k, &inode_u);
-		bch2_inode_opts_get_inode(c, &inode_u, opts);
-	}
+	extent_update_inode_opts(c, bkey_i_to_s_c_inode_v3(k_mut), opts);
 
 	/*
-	 * Crazy performance optimization:
-	 * Every extent update needs to also update the inode: the inode trigger
-	 * will set bi->journal_seq to the journal sequence number of this
-	 * transaction - for fsync.
-	 *
-	 * But if that's the only reason we're updating the inode (we're not
-	 * updating bi_size or bi_sectors), then we don't need the inode update
-	 * to be journalled - if we crash, the bi_journal_seq update will be
-	 * lost, but that's fine.
+	 * If only bi_journal_seq changes, fsync needs the new sequence
+	 * but recovery doesn't need the inode update in the journal.
 	 */
 	unsigned inode_update_flags = BTREE_UPDATE_nojournal;
 
@@ -1029,16 +1075,17 @@ static inline int bch2_extent_update_i_size_sectors(struct btree_trans *trans,
 				 inode_update_flags);
 }
 
-int bch2_extent_update(struct btree_trans *trans,
-		       subvol_inum inum,
-		       struct btree_iter *iter,
-		       struct bkey_i *k, unsigned k_buf_u64s,
-		       struct disk_reservation *disk_res,
-		       u64 new_i_size,
-		       s64 *i_sectors_delta_total,
-		       bool check_enospc,
-		       u32 change_cookie,
-		       struct closure *flush)
+static int __bch2_extent_update(struct btree_trans *trans,
+				subvol_inum inum,
+				struct btree_iter *iter,
+				struct bkey_i *k, unsigned k_buf_u64s,
+				struct disk_reservation *disk_res,
+				u64 new_i_size,
+				s64 *i_sectors_delta_total,
+				bool check_enospc,
+				u32 change_cookie,
+				struct closure *flush,
+				u64 *journal_seq)
 {
 	struct bch_fs *c = trans->c;
 	bool usage_increasing;
@@ -1080,7 +1127,8 @@ int bch2_extent_update(struct btree_trans *trans,
 	struct bch_inode_opts opts;
 	try(bch2_extent_update_i_size_sectors(trans, iter,
 					      min(k->k.p.offset << 9, new_i_size),
-					      i_sectors_delta, &opts));
+					      i_sectors_delta, &opts,
+					      journal_seq != NULL));
 
 	try(bch2_bkey_set_needs_reconcile(trans, NULL, &opts, bkey_i_to_s(k), k_buf_u64s,
 					  SET_NEEDS_RECONCILE_foreground,
@@ -1088,7 +1136,7 @@ int bch2_extent_update(struct btree_trans *trans,
 	try(bch2_trans_update(trans, iter, k,
 			      BTREE_TRIGGER_set_needs_reconcile_done));
 
-	try(bch2_trans_commit_flush(trans, disk_res, NULL, flush,
+	try(bch2_trans_commit_flush(trans, disk_res, journal_seq, flush,
 				    BCH_TRANS_COMMIT_no_check_rw|
 				    BCH_TRANS_COMMIT_no_enospc));
 
@@ -1096,6 +1144,22 @@ int bch2_extent_update(struct btree_trans *trans,
 		*i_sectors_delta_total += i_sectors_delta;
 	bch2_btree_iter_set_pos(iter, next_pos);
 	return 0;
+}
+
+int bch2_extent_update(struct btree_trans *trans,
+		       subvol_inum inum,
+		       struct btree_iter *iter,
+		       struct bkey_i *k, unsigned k_buf_u64s,
+		       struct disk_reservation *disk_res,
+		       u64 new_i_size,
+		       s64 *i_sectors_delta_total,
+		       bool check_enospc,
+		       u32 change_cookie,
+		       struct closure *flush)
+{
+	return __bch2_extent_update(trans, inum, iter, k, k_buf_u64s, disk_res,
+				    new_i_size, i_sectors_delta_total,
+				    check_enospc, change_cookie, flush, NULL);
 }
 
 static int bch2_write_index_default(struct bch_write_op *op)
@@ -1141,13 +1205,14 @@ static int bch2_write_index_default(struct bch_write_op *op)
 					bkey_start_pos(&sk.k->k),
 					BTREE_ITER_slots|BTREE_ITER_intent);
 
-		ret =   bch2_extent_update(trans, inum, &iter, sk.k,
-					sk.k->k.u64s + 1 + BCH_REPLICAS_MAX,
-					&op->res,
-					op->new_i_size, &op->i_sectors_delta,
-					op->flags & BCH_WRITE_check_enospc,
-					op->opts.change_cookie,
-					flush ? &op->cl : NULL);
+		ret = __bch2_extent_update(trans, inum, &iter, sk.k,
+					   sk.k->k.u64s + 1 + BCH_REPLICAS_MAX,
+					   &op->res,
+					   op->new_i_size, &op->i_sectors_delta,
+					   op->flags & BCH_WRITE_check_enospc,
+					   op->opts.change_cookie,
+					   flush ? &op->cl : NULL,
+					   op->inode_update ? NULL : &op->journal_seq);
 
 		if (bch2_err_matches(ret, BCH_ERR_transaction_restart))
 			continue;
@@ -2198,7 +2263,7 @@ static int bch2_nocow_write_convert_one_unwritten(struct btree_trans *trans,
 	struct bch_inode_opts opts;
 
 	return  bch2_extent_update_i_size_sectors(trans, iter,
-					min(new->k.p.offset << 9, new_i_size), 0, &opts) ?:
+					min(new->k.p.offset << 9, new_i_size), 0, &opts, false) ?:
 		bch2_bkey_set_needs_reconcile(trans, NULL, &opts, bkey_i_to_s(new),
 					      new_buf_u64s,
 					      SET_NEEDS_RECONCILE_foreground,

@@ -173,6 +173,17 @@ loff_t bch2_remap_file_range(struct file *, loff_t, struct file *,
 			     loff_t, loff_t, unsigned);
 
 loff_t bch2_llseek(struct file *, loff_t, int);
-#endif
+
+/* Writes can complete out of order and race inode hash insertion. */
+static inline void bch2_inode_journal_seq_update(struct bch_inode_info *inode, u64 seq)
+{
+	s64 old = atomic64_read(&inode->ei_journal_seq);
+
+	do {
+		if ((u64) old >= seq)
+			break;
+	} while (!atomic64_try_cmpxchg(&inode->ei_journal_seq, &old, seq));
+}
+#endif /* NO_BCACHEFS_FS */
 
 #endif /* _BCACHEFS_FS_IO_H */

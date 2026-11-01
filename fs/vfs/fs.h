@@ -82,6 +82,9 @@ struct bch_inode_info {
 	 */
 	struct bch_devs_mask	ei_devs_need_flush;
 
+	/* Highest journal sequence seen at hash insertion or write completion. */
+	atomic64_t		ei_journal_seq;
+
 	/* copy of inode in btree: */
 	struct bch_inode_unpacked ei_inode;
 

@@ -31,6 +31,7 @@
 #include "util/thread_with_file.h"
 
 #include "vfs/fs.h"
+#include "vfs/io.h"
 #include "vfs/ioctl.h"
 #include "vfs/buffered.h"
 #include "vfs/direct.h"
@@ -524,6 +525,13 @@ retry:
 					  bch2_vfs_inodes_by_inum_params);
 		BUG_ON(ret);
 
+		/*
+		 * Another instance can be written and evicted between inode
+		 * init and hash insertion. Sample after insertion and keep
+		 * any newer sequence a racing write has already recorded.
+		 */
+		bch2_inode_journal_seq_update(inode, journal_cur_seq(&c->journal));
+
 		inode_fake_hash(&inode->v);
 
 		inode_sb_list_add(&inode->v);
@@ -569,6 +577,7 @@ static struct bch_inode_info *__bch2_new_inode(struct bch_fs *c, gfp_t gfp)
 	two_state_lock_init(&inode->ei_pagecache_lock);
 	inode->ei_inodes_idx = idx;
 	inode->ei_flags = 0;
+	atomic64_set(&inode->ei_journal_seq, 0);
 	mutex_init(&inode->ei_quota_lock);
 	memset(&inode->ei_devs_need_flush, 0, sizeof(inode->ei_devs_need_flush));
 	INIT_DELAYED_WORK(&inode->ei_writeback_timer, bch2_vfs_writeback_fn);

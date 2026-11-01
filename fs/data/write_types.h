@@ -112,6 +112,8 @@ struct bch_write_op {
 	unsigned		watermark:3;
 	unsigned		incompressible:1;
 	unsigned		stripe_waited:1;
+	/* Force the inode update for known extending writes. */
+	unsigned		inode_update:1;
 
 	struct bch_devs_list	devs_have;
 	u16			target;
@@ -153,6 +155,9 @@ struct bch_write_op {
 
 	u64			new_i_size;
 	s64			i_sectors_delta;
+
+	/* Last committed extent sequence, even if a later extent failed. */
+	u64			journal_seq;
 
 	struct keylist		insert_keys;
 	u64			inline_keys[BKEY_EXTENT_U64s_MAX * 2];

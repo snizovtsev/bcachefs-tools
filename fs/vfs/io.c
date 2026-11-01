@@ -214,8 +214,9 @@ fsck_err:
 }
 
 /*
- * inode->ei_inode.bi_journal_seq won't be up to date since it's set in an
- * insert trigger: look up the btree inode instead
+ * The insert trigger sets bi_journal_seq after we copy the inode into
+ * the VFS inode. Read it from the btree and include any plain overwrites
+ * recorded only in ei_journal_seq.
  */
 static int bch2_flush_inode(struct bch_fs *c,
 			    struct bch_inode_info *inode,
@@ -230,7 +231,21 @@ static int bch2_flush_inode(struct bch_fs *c,
 		return -EROFS;
 
 	int ret = bch2_trans_commit_do(c, NULL, NULL, 0,
-			    bch2_get_inode_journal_seq_trans(trans, inode_inum(inode), flushed_seq)) ?:
+			    bch2_get_inode_journal_seq_trans(trans, inode_inum(inode), flushed_seq));
+
+	if (!ret) {
+		u64 seq = atomic64_read(&inode->ei_journal_seq);
+
+		/*
+		 * If we raced the sample in bch2_inode_hash_insert() and no
+		 * write has supplied a sequence, cover earlier instances here.
+		 */
+		if (!seq)
+			seq = journal_cur_seq(&c->journal);
+		*flushed_seq = max(*flushed_seq, seq);
+	}
+
+	ret = ret ?:
 		  bch2_journal_flush_seq(&c->journal, *flushed_seq, TASK_INTERRUPTIBLE) ?:
 		  bch2_inode_flush_nocow_writes(c, inode);
 	enumerated_ref_put(&c->writes, BCH_WRITE_REF_fsync);

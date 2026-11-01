@@ -641,9 +641,10 @@ static void bch2_writepage_io_done(struct bch_write_op *op)
 	 */
 
 	/*
-	 * The writeback flag is effectively our ref on the inode -
-	 * fixup i_blocks before calling folio_end_writeback:
+	 * folio_end_writeback() wakes fsync and can drop our last inode
+	 * reference. Publish the journal sequence and fix up i_blocks first.
 	 */
+	bch2_inode_journal_seq_update(io->inode, io->op.journal_seq);
 	bch2_i_sectors_acct(c, io->inode, NULL, io->op.i_sectors_delta);
 
 	bio_for_each_folio_all(fi, bio) {
