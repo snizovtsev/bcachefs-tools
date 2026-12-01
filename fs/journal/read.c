@@ -1000,6 +1000,17 @@ static bool journal_has_any_missing(struct bch_fs *c, u64 start_seq, u64 end_seq
 }
 
 /*
+ * A device the journal no longer writes to still has its journal buckets, and
+ * old entries in them: only read those when asked for everything.
+ */
+static bool journal_read_wants_dev(struct bch_fs *c, struct bch_dev *ca)
+{
+	return c->opts.read_entire_journal ||
+		c->opts.fsck ||
+		(bch2_dev_has_data(c, ca) & (1 << BCH_DATA_journal));
+}
+
+/*
  * Re-read every journal bucket on every member device that could have used
  * the bsearch fast path (ja->nr > 32), in parallel via the existing closure
  * infrastructure. A fresh stack closure parents the round; we set
@@ -1023,7 +1034,7 @@ static int journal_retry_full_read(struct bch_fs *c, struct journal_list *jlist)
 	for_each_member_device(c, ca) {
 		struct journal_device *ja = &ca->journal;
 
-		if (ja->nr <= 32)
+		if (ja->nr <= 32 || !journal_read_wants_dev(c, ca))
 			continue;
 
 		if (!(ca->mi.state == BCH_MEMBER_STATE_rw ||
@@ -1210,9 +1221,7 @@ int bch2_journal_read(struct bch_fs *c, struct journal_start_info *info)
 	mutex_init(&jlist.lock);
 
 	for_each_member_device(c, ca) {
-		if (!c->opts.read_entire_journal &&
-		    !c->opts.fsck &&
-		    !(bch2_dev_has_data(c, ca) & (1 << BCH_DATA_journal)))
+		if (!journal_read_wants_dev(c, ca))
 			continue;
 
 		if ((ca->mi.state == BCH_MEMBER_STATE_rw ||
