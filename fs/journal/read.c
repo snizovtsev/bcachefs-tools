@@ -979,6 +979,9 @@ struct u64_range bch2_journal_entry_missing_range(struct bch_fs *c, u64 start, u
  * path; the bsearch on any single device may legitimately have gaps on
  * multi-device + replication setups, but the union across devices must
  * cover the live range.
+ *
+ * An entry we read but won't replay - a noflush entry after the newest flush -
+ * is not missing: this asks what the read found, not what replay will use.
  */
 static bool journal_has_any_missing(struct bch_fs *c, u64 start_seq, u64 end_seq)
 {
@@ -990,7 +993,7 @@ static bool journal_has_any_missing(struct bch_fs *c, u64 start_seq, u64 end_seq
 	genradix_for_each_from(&c->journal_entries, radix_iter, _i,
 			journal_entry_radix_idx(c, max(start_seq, c->journal_entries_base_seq))) {
 		i = *_i;
-		if (journal_replay_ignore(i))
+		if (!i)
 			continue;
 		if (bch2_journal_entry_missing_range(c, seq, le64_to_cpu(i->j.seq)).start)
 			return true;
@@ -1215,8 +1218,6 @@ int bch2_journal_read(struct bch_fs *c, struct journal_start_info *info)
 	u64 seq;
 	int ret = 0;
 
-	memset(info, 0, sizeof(*info));
-
 	closure_init_stack(&jlist.cl);
 	mutex_init(&jlist.lock);
 
@@ -1240,6 +1241,9 @@ int bch2_journal_read(struct bch_fs *c, struct journal_start_info *info)
 
 	if (jlist.ret)
 		return jlist.ret;
+again:
+	memset(info, 0, sizeof(*info));
+	last_write_torn = false;
 
 	/*
 	 * Iterating in reverse, find the most recent flush entry and compute
@@ -1298,6 +1302,36 @@ int bch2_journal_read(struct bch_fs *c, struct journal_start_info *info)
 	if (!info->cur_seq) {
 		bch_info(c, "journal read done, but no entries found");
 		return 0;
+	}
+
+	/*
+	 * The fast path walks back from the write head and takes the first
+	 * empty bucket for the end of the journal. A journal write that was in
+	 * flight when we crashed, and never landed, leaves an empty bucket of
+	 * its own among the unflushed entries - newer writes can complete
+	 * first - and the walk stops there, short of the newest flush.
+	 *
+	 * What it found is only the journal if it's all there, from last_seq
+	 * to the newest entry. If not, read everything and start over: the
+	 * newest flush entry may be one we haven't seen yet, and the one we
+	 * picked may be a stale one, from a device the journal has since left.
+	 */
+	if (bsearch_used) {
+		u64 need_from = info->last_seq;
+		if (c->opts.journal_rewind)
+			need_from = min(need_from, c->opts.journal_rewind);
+
+		if (!info->replay_end ||
+		    journal_has_any_missing(c, need_from, info->cur_seq - 1)) {
+			try(journal_retry_full_read(c, &jlist));
+			bsearch_used = false;
+
+			/* Undo the scan above: */
+			genradix_for_each(&c->journal_entries, radix_iter, _i)
+				if (*_i)
+					(*_i)->ignore_blacklisted = false;
+			goto again;
+		}
 	}
 
 	if (!info->replay_end) {
@@ -1366,20 +1400,6 @@ int bch2_journal_read(struct bch_fs *c, struct journal_start_info *info)
 				    "found blacklisted journal entry %llu", seq);
 			i->ignore_blacklisted = true;
 		}
-	}
-
-	/*
-	 * If the per-device bsearch fast path was used, it may legitimately
-	 * have gaps in any single device's bucket_seq (multi-device with
-	 * replication: seqs that went to other devices), so the only valid
-	 * place to verify completeness is here, against the union of all
-	 * devices' entries in c->journal_entries. If anything's missing,
-	 * fall back to a full per-device read before erroring.
-	 */
-	if (bsearch_used &&
-	    journal_has_any_missing(c, drop_before, info->replay_end)) {
-		try(journal_retry_full_read(c, &jlist));
-		bsearch_used = false;
 	}
 
 	try(bch2_journal_check_for_missing(c, drop_before, info->replay_end));
