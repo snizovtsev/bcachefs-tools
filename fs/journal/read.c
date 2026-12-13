@@ -679,84 +679,97 @@ static int journal_walk_inuse(struct bch_dev *ca,
 }
 
 /*
- * Locate the in-use journal bucket range, populating `order` with all
- * live buckets:
- *
- *   - Fast path: binary search forward from an anchor to the head,
- *     then backwards walk while seqs are monotonic and bucket-contiguous.
- *
- *   - Slow fallback: if bsearch / walk / monotonicity / contiguity fails,
- *     ensure every bucket has been peeked, then rebuild order from every
- *     non-empty peeked bucket. Anchor descent already covers the whole
- *     ring when no anchor is found early, so the additional peeks here
- *     are bounded by ja->nr.
- *
- *   - Anchor-not-found: every bucket peeked and empty -> journal is
- *     empty. `order` stays empty; caller falls through to the slow
- *     full-bucket-read path (which handles the empty-journal case too).
- *
- * Returns 0 on success (including empty-journal), -1 on alloc / IO /
- * darray_push failure.
+ * Finish peeking the ring and replace @order with the nonempty buckets
+ * outside the walk. Once every header is known, reuse the bitmap to
+ * exclude the buckets we already covered.
  */
-static int journal_bsearch_collect(struct bch_dev *ca,
-				   struct journal_read_buf *buf,
-				   darray_journal_bucket_entry *order)
+static int journal_collect_remaining(struct bch_dev *ca,
+				     struct journal_read_buf *buf,
+				     unsigned long *peeked,
+				     darray_journal_bucket_entry *order)
 {
 	struct journal_device *ja = &ca->journal;
-	int ret = -1;
+	unsigned i;
 
-	unsigned long *peeked = kvcalloc(BITS_TO_LONGS(ja->nr),
-					 sizeof(unsigned long), GFP_KERNEL);
-	if (!peeked)
-		return -1;
+	for (i = 0; i < ja->nr; i++)
+		if (journal_peek_once(ca, buf, peeked, i) < 0)
+			return -1;
 
-	int anchor = journal_anchor_bucket(ca, buf, peeked);
-	if (anchor < 0) {
-		/* journal is empty — every bucket peeked, none had a jset */
-		ret = 0;
-		goto out;
+	darray_for_each(*order, e)
+		__clear_bit(e->bucket, peeked);
+	order->nr = 0;
+
+	for_each_set_bit(i, peeked, ja->nr) {
+		if (!ja->bucket_seq[i])
+			continue;
+
+		journal_bucket_entry e = { .bucket = i, .seq = ja->bucket_seq[i] };
+		try(darray_push(order, e));
 	}
+	return 0;
+}
+
+/* Find the write head and collect the contiguous run ending there. */
+static int journal_bsearch_collect(struct bch_dev *ca,
+				   struct journal_read_buf *buf,
+				   unsigned long *peeked,
+				   darray_journal_bucket_entry *order)
+{
+	int anchor = journal_anchor_bucket(ca, buf, peeked);
+	if (anchor < 0)
+		return 0;
 
 	int head = journal_bsearch_head(ca, buf, peeked, anchor);
-	if (head < 0)
-		goto rebuild;
+	if (head >= 0 && !journal_walk_inuse(ca, buf, peeked, head, order))
+		return 0;
 
-	if (journal_walk_inuse(ca, buf, peeked, head, order))
-		goto rebuild;
-
-	/*
-	 * No post-walk seq-contiguity check: walk_inuse already enforces
-	 * strictly-decreasing seqs, which is the correct invariant for both
-	 * single-device (descend by 1) and multi-device with replication
-	 * (gaps where a seq went to other devices, no two adjacent buckets
-	 * with the same seq on this device).
-	 */
-	ret = 0;
-	goto out;
-
-rebuild:
-	/*
-	 * Bsearch / walk / validation failed. Peek any remaining unpeeked
-	 * buckets so we have a complete view, then rebuild order from every
-	 * non-empty bucket (same as the old Pass 1 loop did).
-	 */
+	/* The walk failed validation. Rebuild the order from every bucket. */
 	order->nr = 0;
-	for (unsigned i = 0; i < ja->nr; i++) {
-		s64 s = journal_peek_once(ca, buf, peeked, i);
-		if (s < 0)
-			goto out;
-		if (!s)
-			continue;
-		journal_bucket_entry e = { .bucket = i, .seq = (u64)s };
-		if (darray_push(order, e))
-			goto out;
+	return journal_collect_remaining(ca, buf, peeked, order);
+}
+
+/*
+ * Read newest first. If requested, return the oldest bucket we keep,
+ * or -1 in @last_seq_idx if the walk stopped short of last_seq.
+ */
+static int journal_read_live(struct bch_dev *ca,
+			     struct journal_read_buf *buf,
+			     struct journal_list *jlist,
+			     darray_journal_bucket_entry *order,
+			     int *last_seq_idx)
+{
+	struct journal_device *ja = &ca->journal;
+	u64 oldest_first_seq = U64_MAX;
+	unsigned nr_read = 0;
+	int idx = 0;
+
+	darray_sort(*order, journal_bucket_entry_cmp);
+	darray_for_each(*order, e) {
+		try(journal_read_bucket(ca, buf, jlist, e->bucket));
+		nr_read++;
+		oldest_first_seq = e->seq;
+
+		/*
+		 * The full read leaves the bucket's maximum seq in bucket_seq.
+		 * Stop once even that is older than what replay or scrub needs.
+		 */
+		u64 keep_from;
+		scoped_guard(mutex, &jlist->lock)
+			keep_from = journal_list_keep_from(jlist);
+		if (keep_from && ja->bucket_seq[e->bucket] < keep_from)
+			break;
+
+		idx = e->bucket;
 	}
-	ret = 0;
-out:
-	kvfree(peeked);
-	if (ret)
-		order->nr = 0;
-	return ret;
+
+	bch_verbose_dev(ca, "journal read: %u/%u buckets read", nr_read, ja->nr);
+
+	if (last_seq_idx) {
+		guard(mutex)(&jlist->lock);
+		*last_seq_idx = jlist->last_seq && oldest_first_seq <= jlist->last_seq
+			? idx : -1;
+	}
+	return 0;
 }
 
 static CLOSURE_CALLBACK(bch2_journal_read_device)
@@ -789,48 +802,38 @@ static CLOSURE_CALLBACK(bch2_journal_read_device)
 	if (!c->opts.read_entire_journal && ja->nr > 32 && !jlist->full_read) {
 		CLASS(darray_journal_bucket_entry, order)();
 
-		/*
-		 * Fast path: O(log nr + dirty_size) peeks via binary search +
-		 * monotonic backwards walk. journal_bsearch_collect handles
-		 * its own fallback internally (rebuilds order from all peeked
-		 * buckets if bsearch / walk fails). An empty order on return
-		 * means the journal itself is empty -> slow full-bucket-read.
-		 */
-		ret = journal_bsearch_collect(ca, &buf, &order);
+		unsigned long *peeked __free(kvfree) =
+			kvcalloc(BITS_TO_LONGS(ja->nr), sizeof(*peeked), GFP_KERNEL);
+		if (!peeked) {
+			ret = bch_err_throw(c, ENOMEM_journal_read_bucket);
+			goto err;
+		}
+
+		ret = journal_bsearch_collect(ca, &buf, peeked, &order);
 		if (ret)
 			goto err;
 
 		if (!order.nr)
 			goto full_read;
 
-		/*
-		 * Sort by seq descending, then read in that order. Once
-		 * we've read past what we keep (last_seq, or the journal
-		 * scrub's start), all remaining buckets are dead — stop.
-		 */
-		darray_sort(order, journal_bucket_entry_cmp);
+		int last_seq_idx;
+		ret = journal_read_live(ca, &buf, jlist, &order, &last_seq_idx);
+		if (ret)
+			goto err;
 
-		unsigned last_seq_idx = 0;
-		unsigned nr_read = 0;
-		darray_for_each(order, e) {
-			ret = journal_read_bucket(ca, &buf, jlist, e->bucket);
+		/*
+		 * A crash can leave a discarded bucket among live entries if
+		 * a later write completed first. If the walk stopped there,
+		 * look for the missing flush in the rest of this device.
+		 * The hole itself breaks monotonicity, so skip that check.
+		 */
+		if (last_seq_idx < 0) {
+			ret = journal_collect_remaining(ca, &buf, peeked, &order);
+			if (!ret && order.nr)
+				ret = journal_read_live(ca, &buf, jlist, &order, NULL);
 			if (ret)
 				goto err;
-			nr_read++;
-
-			u64 keep_from;
-			scoped_guard(mutex, &jlist->lock)
-				keep_from = journal_list_keep_from(jlist);
-
-			/*
-			 * Once we've established where to keep from and this
-			 * bucket's max seq (now in bucket_seq from the full
-			 * read) is below it, we're done:
-			 */
-			if (keep_from && ja->bucket_seq[e->bucket] < keep_from)
-				break;
-
-			last_seq_idx = e->bucket;
+			goto done;
 		}
 
 		/*
@@ -866,7 +869,7 @@ static CLOSURE_CALLBACK(bch2_journal_read_device)
 			if (!monotonic) {
 				CLASS(bch_log_msg, msg)(c);
 				prt_printf(&msg.m, "%s: journal bucket seqs not monotonic\n"
-					   "  last_seq bucket %u write head bucket %u seq %llu:\n",
+					   "  last_seq bucket %d write head bucket %u seq %llu:\n",
 					   ca->name, last_seq_idx, max_bucket,
 					   ja->bucket_seq[max_bucket]);
 
@@ -884,9 +887,6 @@ static CLOSURE_CALLBACK(bch2_journal_read_device)
 				bch2_sb_error_count(c, BCH_FSCK_ERR_journal_bucket_seq_not_monotonic);
 			}
 		}
-
-		bch_verbose_dev(ca, "journal read: %u/%u buckets read",
-			nr_read, ja->nr);
 
 		goto done;
 	}
