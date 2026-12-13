@@ -163,6 +163,8 @@ struct journal_list {
 	struct mutex		lock;
 	int			ret;
 	bool			full_read;
+	/* A gap past replay_end may hide a newer flush on a partial scan. */
+	bool			partial;
 };
 
 /* Entries before this aren't needed (0: none found yet, keep everything) */
@@ -354,6 +356,7 @@ static int journal_entry_add(struct bch_fs *c, struct bch_dev *ca,
 struct journal_read_buf {
 	void		*data;
 	size_t		size;
+	bool		partial;
 };
 
 static int journal_read_buf_realloc(struct bch_fs *c, struct journal_read_buf *b,
@@ -391,6 +394,7 @@ static int journal_read_bucket(struct bch_dev *ca,
 	bch2_account_io_completion(ca, BCH_MEMBER_ERROR_read, submit_time, !ret);
 
 	if (ret) {
+		buf->partial = true;
 		bch_err_dev_ratelimited(ca,
 					"journal read error: sector %llu", offset);
 		/*
@@ -779,7 +783,7 @@ static CLOSURE_CALLBACK(bch2_journal_read_device)
 	struct bch_fs *c = ca->fs;
 	struct journal_list *jlist =
 		container_of(cl->parent, struct journal_list, cl);
-	struct journal_read_buf buf = { NULL, 0 };
+	struct journal_read_buf buf = {};
 	unsigned i;
 	int ret = 0;
 
@@ -835,6 +839,8 @@ static CLOSURE_CALLBACK(bch2_journal_read_device)
 				goto err;
 			goto done;
 		}
+
+		buf.partial = true;
 
 		/*
 		 * Check monotonicity: walk all journal buckets backwards
@@ -898,6 +904,11 @@ full_read:
 	}
 
 done:
+	if (buf.partial) {
+		guard(mutex)(&jlist->lock);
+		jlist->partial = true;
+	}
+
 	/*
 	 * Set dirty_idx to indicate the entire journal is full and needs to be
 	 * reclaimed - journal reclaim will immediately reclaim whatever isn't
@@ -995,6 +1006,8 @@ static bool journal_has_any_missing(struct bch_fs *c, u64 start_seq, u64 end_seq
 		i = *_i;
 		if (!i)
 			continue;
+		if (le64_to_cpu(i->j.seq) > end_seq)
+			break;
 		if (bch2_journal_entry_missing_range(c, seq, le64_to_cpu(i->j.seq)).start)
 			return true;
 		seq = le64_to_cpu(i->j.seq) + 1;
@@ -1163,7 +1176,7 @@ int bch2_journal_reread_for_rewind(struct bch_fs *c)
 					   BCH_DEV_READ_REF_journal_read))
 			continue;
 
-		struct journal_read_buf buf = { NULL, 0 };
+		struct journal_read_buf buf = {};
 		int ret = journal_read_buf_realloc(c, &buf, bucket_bytes(ca));
 		if (ret) {
 			enumerated_ref_put(&ca->io_ref[READ],
@@ -1305,24 +1318,17 @@ again:
 	}
 
 	/*
-	 * The fast path walks back from the write head and takes the first
-	 * empty bucket for the end of the journal. A journal write that was in
-	 * flight when we crashed, and never landed, leaves an empty bucket of
-	 * its own among the unflushed entries - newer writes can complete
-	 * first - and the walk stops there, short of the newest flush.
-	 *
-	 * What it found is only the journal if it's all there, from last_seq
-	 * to the newest entry. If not, read everything and start over: the
-	 * newest flush entry may be one we haven't seen yet, and the one we
-	 * picked may be a stale one, from a device the journal has since left.
+	 * A partial scan can miss a newer flush inside any observed gap.
+	 * With complete coverage, only gaps in the replay range matter.
 	 */
 	if (bsearch_used) {
+		bool partial = jlist.partial || test_bit(JOURNAL_degraded, &c->journal.flags);
+		u64 end = partial ? info->cur_seq - 1 : info->replay_end;
 		u64 need_from = info->last_seq;
 		if (c->opts.journal_rewind)
 			need_from = min(need_from, c->opts.journal_rewind);
 
-		if (!info->replay_end ||
-		    journal_has_any_missing(c, need_from, info->cur_seq - 1)) {
+		if (!info->replay_end || journal_has_any_missing(c, need_from, end)) {
 			try(journal_retry_full_read(c, &jlist));
 			bsearch_used = false;
 
