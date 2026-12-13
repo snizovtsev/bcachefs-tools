@@ -195,8 +195,12 @@ impl JournalEntries {
         self.0.iter_rev().filter_map(|(_, i)| i.as_ref())
     }
 
+    fn read_from(&self, fs: &Fs, seq: u64) -> impl Iterator<Item = &Replay> {
+        self.0.iter_from(Self::idx_from(fs, seq)).filter_map(|(_, i)| i.as_ref())
+    }
+
     fn kept_from(&self, fs: &Fs, seq: u64) -> impl Iterator<Item = &Replay> {
-        self.0.iter_from(Self::idx_from(fs, seq)).filter_map(|(_, i)| i.as_ref().filter(|i| !i.ignored()))
+        self.read_from(fs, seq).filter(|i| !i.ignored())
     }
 
     fn slots_mut(&mut self) -> impl Iterator<Item = &mut Option<Replay>> {
@@ -753,13 +757,15 @@ struct WriteHead {
 struct Found {
     seqs: Vec<u64>,
     head: Option<WriteHead>,
+    /* A gap past replay_end may hide a newer flush if any scan was partial. */
+    partial: bool,
 }
 
 impl Found {
     /// Merged into @ca's ring: each bucket's seq the newest any read saw, and
     /// cur the newest entry's bucket if it's newer than any before.
     fn merge(self, ca: &Dev) {
-        let Found { seqs, head } = self;
+        let Found { seqs, head, .. } = self;
         ca.with_journal_ring(|r| {
             for (s, &n) in r.seqs_mut().iter_mut().zip(seqs.iter()) {
                 *s = (*s).max(n);
@@ -787,7 +793,7 @@ impl<'a> DevReader<'a> {
         let buf = io_buf(bytes, Flags::empty()).map_err(|_| fs.err(Errcode::ENOMEM_journal_read_buf_realloc))?;
         let bio = BioBox::<Bio<Buffer<_>>>::new::<BchError, _>(
             Buffer::nr_vecs(&buf), c::req_op_REQ_OP_READ, |b| b.init_from(|bio| Ok(Buffer::fill(bio, buf))))?;
-        let found = Found { seqs: Vec::from_elem(0, buckets.len())?, head: None };
+        let found = Found { seqs: Vec::from_elem(0, buckets.len())?, head: None, partial: false };
         Ok(DevReader { fs, ca, buckets, found, bio })
     }
 
@@ -816,6 +822,7 @@ impl<'a> DevReader<'a> {
         ca.account_io_completion(MemberErrorType::read, submit_time, ret.is_ok());
 
         let Ok(buf) = ret else {
+            self.found.partial = true;
             ratelimit!(ca.log()).err(message!(
                 "journal read error: sector {}", offset));
             /*
@@ -910,6 +917,7 @@ impl<'a> DevReader<'a> {
     fn peek_bucket(&mut self, bucket: usize) -> bool {
         let sector = self.bucket_to_sector(bucket);
         let Ok(buf) = read_at(self.ca, &mut self.bio, sector, 512 << self.fs.block_bits()) else {
+            self.found.partial = true;
             return false; /* not fatal - bucket may be readable on another device */
         };
 
@@ -1020,6 +1028,7 @@ impl<'a> DevReader<'a> {
         }
 
         if let Some(last_seq_idx) = self.read_live(read, &mut order)? {
+            self.found.partial = true;
             /* A crash can leave a hole in an otherwise healthy journal. */
             if !past_hole {
                 self.check_monotonic(last_seq_idx);
@@ -1058,7 +1067,7 @@ impl<'a> DevReader<'a> {
 /// Each of @devs read, in parallel, each one's finds put in its slot, then
 /// merged into its ring.
 fn read_devices(fs: &Fs, read: &ReadLock<'_>, devs: Vec<DevIoRef<DevReadRefKind>>,
-                full_read: bool) -> Result<(), BchError> {
+                full_read: bool) -> Result<bool, BchError> {
     let mut found: Vec<Option<Found>> = Vec::try_from_iter(devs.iter().map(|_| None))?;
 
     let ret = par::scope(Backend::Workqueue(Queue::system_dfl()), fs.tasks(), |s| {
@@ -1084,8 +1093,10 @@ fn read_devices(fs: &Fs, read: &ReadLock<'_>, devs: Vec<DevIoRef<DevReadRefKind>
         Ok(())
     });
 
+    let mut partial = fs.journal.flags.get(JournalFlag::degraded);
     for (ca, found) in devs.iter().zip(found) {
         if let Some(found) = found {
+            partial |= found.partial;
             found.merge(ca);
             /*
              * Set dirty_idx to indicate the entire journal is full and needs to be
@@ -1095,7 +1106,7 @@ fn read_devices(fs: &Fs, read: &ReadLock<'_>, devs: Vec<DevIoRef<DevReadRefKind>
             ca.with_journal_ring(JournalRing::start);
         }
     }
-    ret
+    ret.map(|()| partial)
 }
 
 fn journal_devs(fs: &Fs, want: impl Fn(&Dev) -> bool, degraded: bool)
@@ -1144,12 +1155,14 @@ pub fn journal_entry_missing_range(fs: &Fs, start: u64, end: u64) -> Option<Rang
  * path; the bsearch on any single device may legitimately have gaps on
  * multi-device + replication setups, but the union across devices must
  * cover the live range.
+ *
+ * Count noflush entries even when newest_flush() marked them ignored.
  */
 fn journal_has_any_missing(fs: &Fs, entries: &JournalEntries, start_seq: u64, end_seq: u64) -> bool {
     let mut seq = start_seq;
 
     /* From start_seq: entries before it are only kept for the journal scrub */
-    for i in entries.kept_from(fs, start_seq) {
+    for i in entries.read_from(fs, start_seq).take_while(|i| i.seq() <= end_seq) {
         if journal_entry_missing_range(fs, seq, i.seq()).is_some() {
             return true;
         }
@@ -1383,7 +1396,7 @@ pub fn journal_read(fs: &Fs) -> Result<JournalStartInfo, BchError> {
             fs.opts.fsck.get() ||
             ca.has_data().contains(DataTypes::journal)
     };
-    read_devices(fs, &read, journal_devs(fs, &wanted, true)?, false)?;
+    let partial = read_devices(fs, &read, journal_devs(fs, &wanted, true)?, false)?;
 
     let mut state = read.lock();
 
@@ -1392,8 +1405,8 @@ pub fn journal_read(fs: &Fs) -> Result<JournalStartInfo, BchError> {
      * have gaps in any single device's bucket_seq (multi-device with
      * replication: seqs that went to other devices), so the only valid
      * place to verify completeness is here, against the union of all
-     * devices' entries. If anything's missing - or there's no flush entry
-     * - fall back to a full per-device read, before using any of it.
+     * devices' entries. A partial scan can miss a newer flush in a gap
+     * past replay_end. With complete coverage, only replay gaps matter.
      */
     let read_whole = |newest: &Newest, entries: &JournalEntries| match newest {
         Newest::Nothing         => true,
@@ -1403,7 +1416,8 @@ pub fn journal_read(fs: &Fs) -> Result<JournalStartInfo, BchError> {
                 0       => info.last_seq,
                 rewind  => info.last_seq.min(rewind),
             };
-            !journal_has_any_missing(fs, entries, need_from, info.replay_end)
+            let end = if partial { info.cur_seq - 1 } else { info.replay_end };
+            !journal_has_any_missing(fs, entries, need_from, end)
         }
     };
 
