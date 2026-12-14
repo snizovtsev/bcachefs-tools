@@ -507,10 +507,8 @@ static int journal_bucket_entry_cmp(const void *_a, const void *_b)
 }
 
 /*
- * Read just the first block of a journal bucket to extract the sequence
- * number from the jset header. Returns 0 on success (seq stored in
- * ja->bucket_seq[bucket]), or the seq is left at 0 if the bucket
- * doesn't contain a valid journal entry.
+ * The search treats a missing header as an empty bucket. If the read
+ * failed, the caller must retry the whole device before trusting the head.
  */
 static int journal_peek_bucket(struct bch_dev *ca,
 			       struct journal_read_buf *buf,
@@ -518,13 +516,18 @@ static int journal_peek_bucket(struct bch_dev *ca,
 {
 	struct bch_fs *c = ca->fs;
 	struct journal_device *ja = &ca->journal;
+	u64 sector = bucket_to_sector(ca, ja->buckets[bucket]);
 
 	int ret = bch2_bio_submit_buf_wait(ca->disk_sb.bdev,
 					   buf->data, block_bytes(c),
-					   bucket_to_sector(ca, ja->buckets[bucket]),
-					   REQ_OP_READ);
-	if (ret)
-		return 0; /* not fatal - bucket may be readable on another device */
+					   sector, REQ_OP_READ);
+	if (ret) {
+		buf->partial = true;
+		bch_err_dev_ratelimited(ca,
+			"journal header read error: sector %llu, reading device journal in full",
+			sector);
+		return 0;
+	}
 
 	struct jset *j = buf->data;
 	if (le64_to_cpu(j->magic) != jset_magic(c))
@@ -732,6 +735,11 @@ static int journal_bsearch_collect(struct bch_dev *ca,
 	return journal_collect_remaining(ca, buf, peeked, order);
 }
 
+static bool journal_walk_reached_last_seq(u64 oldest_first_seq, u64 last_seq)
+{
+	return last_seq && oldest_first_seq <= last_seq;
+}
+
 /*
  * Read newest first. If requested, return the oldest bucket we keep,
  * or -1 in @last_seq_idx if the walk stopped short of last_seq.
@@ -770,7 +778,7 @@ static int journal_read_live(struct bch_dev *ca,
 
 	if (last_seq_idx) {
 		guard(mutex)(&jlist->lock);
-		*last_seq_idx = jlist->last_seq && oldest_first_seq <= jlist->last_seq
+		*last_seq_idx = journal_walk_reached_last_seq(oldest_first_seq, jlist->last_seq)
 			? idx : -1;
 	}
 	return 0;
@@ -817,7 +825,8 @@ static CLOSURE_CALLBACK(bch2_journal_read_device)
 		if (ret)
 			goto err;
 
-		if (!order.nr)
+		/* A failed peek can make a contiguous older run look like the head. */
+		if (!order.nr || buf.partial)
 			goto full_read;
 
 		int last_seq_idx;
@@ -833,10 +842,15 @@ static CLOSURE_CALLBACK(bch2_journal_read_device)
 		 */
 		if (last_seq_idx < 0) {
 			ret = journal_collect_remaining(ca, &buf, peeked, &order);
-			if (!ret && order.nr)
-				ret = journal_read_live(ca, &buf, jlist, &order, NULL);
 			if (ret)
 				goto err;
+			if (buf.partial)
+				goto full_read;
+			if (order.nr) {
+				ret = journal_read_live(ca, &buf, jlist, &order, NULL);
+				if (ret)
+					goto err;
+			}
 			goto done;
 		}
 
@@ -983,8 +997,17 @@ struct u64_range bch2_journal_entry_missing_range(struct bch_fs *c, u64 start, u
 	return missing;
 }
 
+static struct u64_range journal_scan_bounds(const struct journal_start_info *info,
+					    u64 rewind, bool partial)
+{
+	return (struct u64_range) {
+		.start	= rewind ? min(info->last_seq, rewind) : info->last_seq,
+		.end	= partial ? info->cur_seq : info->replay_end + 1,
+	};
+}
+
 /*
- * Returns true if any seq in [start_seq, end_seq] is missing from
+ * Returns true if any seq in [range.start, range.end) is missing from
  * c->journal_entries (excluding blacklisted ranges). Used to decide whether
  * to fall back to a full per-device journal read after the bsearch fast
  * path; the bsearch on any single device may legitimately have gaps on
@@ -994,25 +1017,25 @@ struct u64_range bch2_journal_entry_missing_range(struct bch_fs *c, u64 start, u
  * An entry we read but won't replay - a noflush entry after the newest flush -
  * is not missing: this asks what the read found, not what replay will use.
  */
-static bool journal_has_any_missing(struct bch_fs *c, u64 start_seq, u64 end_seq)
+static bool journal_has_any_missing(struct bch_fs *c, struct u64_range range)
 {
 	struct genradix_iter radix_iter;
 	struct journal_replay *i, **_i;
-	u64 seq = start_seq;
+	u64 seq = range.start;
 
-	/* From start_seq: entries before it are only kept for the journal scrub */
+	/* Entries before range.start are only kept for the journal scrub. */
 	genradix_for_each_from(&c->journal_entries, radix_iter, _i,
-			journal_entry_radix_idx(c, max(start_seq, c->journal_entries_base_seq))) {
+			journal_entry_radix_idx(c, max(range.start, c->journal_entries_base_seq))) {
 		i = *_i;
 		if (!i)
 			continue;
-		if (le64_to_cpu(i->j.seq) > end_seq)
+		if (le64_to_cpu(i->j.seq) >= range.end)
 			break;
 		if (bch2_journal_entry_missing_range(c, seq, le64_to_cpu(i->j.seq)).start)
 			return true;
 		seq = le64_to_cpu(i->j.seq) + 1;
 	}
-	return bch2_journal_entry_missing_range(c, seq, end_seq + 1).start != 0;
+	return bch2_journal_entry_missing_range(c, seq, range.end).start != 0;
 }
 
 /*
@@ -1323,12 +1346,9 @@ again:
 	 */
 	if (bsearch_used) {
 		bool partial = jlist.partial || test_bit(JOURNAL_degraded, &c->journal.flags);
-		u64 end = partial ? info->cur_seq - 1 : info->replay_end;
-		u64 need_from = info->last_seq;
-		if (c->opts.journal_rewind)
-			need_from = min(need_from, c->opts.journal_rewind);
+		struct u64_range range = journal_scan_bounds(info, c->opts.journal_rewind, partial);
 
-		if (!info->replay_end || journal_has_any_missing(c, need_from, end)) {
+		if (!info->replay_end || journal_has_any_missing(c, range)) {
 			try(journal_retry_full_read(c, &jlist));
 			bsearch_used = false;
 
